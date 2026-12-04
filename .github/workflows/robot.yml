@@ -1,0 +1,63 @@
+name: Chess trainer robot
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Time limit in minutes (20 = quick refresh, 150 = long run)"
+        required: false
+        default: "20"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: chess-robot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Stockfish and chess tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq stockfish
+          pip install --quiet chess requests
+
+      - name: Fetch and analyze games
+        env:
+          MAX_MINUTES: ${{ inputs.minutes || '150' }}
+        run: python robot/analyze.py
+
+      - name: Save results
+        run: |
+          git config user.name "chess-robot"
+          git config user.email "chess-robot@users.noreply.github.com"
+          git add data docs
+          git diff --cached --quiet || git commit -m "Robot: update analysis"
+          git pull --rebase
+          git push
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: docs
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
