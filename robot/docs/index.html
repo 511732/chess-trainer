@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#14171c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Chess Trainer</title>
+<style>
+:root{--bg:#14171c;--card:#1d2128;--line:#2c323b;--text:#e8eaed;--muted:#9aa3ae;--good:#5cc98a;--bad:#ef7a6b;--even:#d9b35b;--accent:#7aa7ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:16px 14px 48px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:10px}
+h1{font-size:20px;margin:0}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:26px 0 10px}
+.sub{color:var(--muted);font-size:13px}
+.btn{background:var(--accent);color:#0b1020;text-decoration:none;font-weight:600;padding:9px 14px;border-radius:10px;white-space:nowrap;font-size:14px}
+.progress{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:6px}
+.progress div{height:100%;background:var(--accent)}
+.tabs{display:flex;gap:6px;overflow-x:auto;margin:16px 0 4px;padding-bottom:4px}
+.tab{border:1px solid var(--line);background:none;color:var(--text);padding:7px 14px;border-radius:999px;font-size:14px;white-space:nowrap}
+.tab.on{background:var(--text);color:var(--bg);border-color:var(--text)}
+.tab.on .sub{color:var(--bg)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:8px}
+.stat b{display:block;font-size:22px}
+.stat span{color:var(--muted);font-size:12px}
+.cat-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.cat-name{font-weight:600}
+.badge{font-size:12px;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.good{color:var(--good)} .bad{color:var(--bad)} .even{color:var(--even)}
+.badge.good{background:rgba(92,201,138,.12)} .badge.bad{background:rgba(239,122,107,.12)} .badge.even{background:rgba(217,179,91,.12)}
+.desc{color:var(--muted);font-size:13px;margin:2px 0 10px}
+.bars{display:grid;grid-template-columns:78px 1fr 56px;gap:6px 8px;align-items:center;font-size:13px}
+.bars span:last-child,.bars b{text-align:right}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden}
+.bar div{height:100%}
+.trend{font-size:12px;color:var(--muted);margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:7px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+tr:last-child td{border-bottom:none}
+th{color:var(--muted);font-weight:500}
+.num{text-align:right}
+a{color:var(--accent);text-decoration:none}
+svg text{fill:var(--muted);font-size:10px}
+.legend{font-size:12px;color:var(--muted);margin-top:4px}
+.empty{color:var(--muted);text-align:center;padding:30px 10px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Chess Trainer</h1><div class="sub" id="who">Loading…</div></div>
+    <a class="btn" href="https://github.com/511732/chess-trainer/actions/workflows/robot.yml" target="_blank" rel="noopener">Refresh now</a>
+  </header>
+  <div id="sync" class="sub"></div>
+  <div class="tabs" id="tabs"></div>
+  <div id="view"></div>
+</main>
+<script>
+const CLASS_NAMES = {rapid:"Rapid", blitz:"Blitz", bullet:"Bullet", daily:"Daily", all:"All games"};
+const CATS = [
+  {k:"accuracy", name:"Overall accuracy", better:"high", desc:"Average move quality across the whole game (Lichess-style, so it won't exactly match chess.com's number)."},
+  {k:"opening", name:"Opening", better:"high", desc:"Move accuracy in the first 12 moves."},
+  {k:"tactics", name:"Tactics", better:"low", unit:"pg", desc:"Mistakes and blunders per game. Lower is better. Stage 2 adds which tactics you miss."},
+  {k:"endgame", name:"Endgame", better:"high", desc:"Move accuracy once most pieces are off the board."},
+  {k:"conversion", name:"Advantage capitalization", better:"high", desc:"Games won after holding a clearly winning position for at least two moves."},
+  {k:"resourcefulness", name:"Resourcefulness", better:"high", desc:"Games drawn or won after being clearly lost for at least two moves."},
+  {k:"time", name:"Time management", better:"low", desc:"Games where your clock fell below 10% of the starting time. Lower is better."}
+];
+let DATA = null, current = null, order = [];
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (v, unit) => v == null ? "–" : (unit === "pg" ? v.toFixed(2) : v.toFixed(1) + "%");
+const day = ts => new Date(ts * 1000).toLocaleDateString(undefined, {day:"numeric", month:"short", year:"2-digit"});
+
+async function load() {
+  try {
+    const r = await fetch("summary.json?v=" + Date.now());
+    if (!r.ok) throw new Error();
+    DATA = await r.json();
+  } catch (e) {
+    document.getElementById("who").textContent = "No data yet";
+    document.getElementById("view").innerHTML = '<div class="card empty">The robot hasn\'t finished its first run yet. Check back once its run shows a green tick on GitHub.</div>';
+    return;
+  }
+  const upd = new Date(DATA.updated);
+  document.getElementById("who").textContent = `${DATA.username} · updated ${upd.toLocaleString(undefined, {dateStyle:"medium", timeStyle:"short"})}`;
+  const total = DATA.monthsTotal, done = DATA.monthsDone;
+  const pct = total ? Math.min(100, Math.round(100 * done / total)) : 100;
+  document.getElementById("sync").innerHTML = pct < 100
+    ? `Analyzing your history: ${DATA.analyzed} games so far · ${done} of ${total} past months complete<div class="progress"><div style="width:${pct}%"></div></div>`
+    : `${DATA.analyzed} games analyzed · full history complete`;
+  order = ["rapid","blitz","bullet","daily","all"].filter(k => DATA.classes[k]);
+  if (!order.length) {
+    document.getElementById("view").innerHTML = '<div class="card empty">No games found yet for this username.</div>';
+    return;
+  }
+  current = order.includes("rapid") ? "rapid" : order[0];
+  renderTabs();
+  render();
+}
+
+function renderTabs() {
+  document.getElementById("tabs").innerHTML = order.map(k =>
+    `<button class="tab ${k === current ? "on" : ""}" data-k="${k}">${CLASS_NAMES[k]} <span class="sub">${DATA.classes[k].n}</span></button>`).join("");
+  document.querySelectorAll(".tab").forEach(b => b.onclick = () => { current = b.dataset.k; renderTabs(); render(); });
+}
+
+function lineChart(series, fy, isTime, labels) {
+  const W = 320, H = 130, L = 34, R = 8, T = 8, B = 18;
+  const all = series.flatMap(s => s.pts.filter(p => p[1] != null));
+  if (all.length < 2) return "";
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (y1 - y0 < 10) { y0 -= 5; y1 += 5; }
+  const sx = x => L + (x1 === x0 ? 0 : (x - x0) / (x1 - x0)) * (W - L - R);
+  const sy = y => T + (1 - (y - y0) / (y1 - y0)) * (H - T - B);
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img">`;
+  for (const v of [y0, (y0 + y1) / 2, y1]) {
+    s += `<line x1="${L}" x2="${W - R}" y1="${sy(v)}" y2="${sy(v)}" style="stroke:var(--line)"/>`;
+    s += `<text x="${L - 4}" y="${sy(v) + 3}" text-anchor="end">${fy(v)}</text>`;
+  }
+  const xl = isTime ? [day(x0), day(x1)] : [labels[0], labels[labels.length - 1]];
+  s += `<text x="${L}" y="${H - 4}">${xl[0]}</text><text x="${W - R}" y="${H - 4}" text-anchor="end">${xl[1]}</text>`;
+  for (const ser of series) {
+    const pts = ser.pts.filter(p => p[1] != null).map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+    s += `<polyline points="${pts}" style="fill:none;stroke:${ser.color};stroke-width:2;stroke-linejoin:round"/>`;
+  }
+  return s + "</svg>";
+}
+
+function catCard(cat, cats) {
+  const r = cats.recent && cats.recent[cat.k];
+  const p = cats.previous && cats.previous[cat.k];
+  const a = cats.all && cats.all[cat.k];
+  if (!r || r.me == null || r.n < 5) {
+    return `<div class="card"><div class="cat-head"><span class="cat-name">${cat.name}</span><span class="badge even">Not enough games yet</span></div><div class="desc">${cat.desc}</div></div>`;
+  }
+  const pg = cat.unit === "pg";
+  const tol = pg ? 0.1 : 1.5;
+  const diff = r.opp == null ? 0 : r.me - r.opp;
+  const better = cat.better === "high" ? diff > tol : diff < -tol;
+  const worse = cat.better === "high" ? diff < -tol : diff > tol;
+  const cls = better ? "good" : worse ? "bad" : "even";
+  const label = better ? "Ahead of opponents" : worse ? "Behind opponents" : "On par";
+  const max = pg ? Math.max(r.me, r.opp ?? 0, 0.5) * 1.2 : 100;
+  const bar = (v, color) => `<div class="bar"><div style="width:${v == null ? 0 : Math.min(100, 100 * v / max)}%;background:${color}"></div></div>`;
+  let trend = "";
+  if (p && p.me != null && p.n >= 5) {
+    const t = r.me - p.me;
+    const up = cat.better === "high" ? t > tol : t < -tol;
+    const down = cat.better === "high" ? t < -tol : t > tol;
+    const was = `(was ${fmt(p.me, cat.unit)} in the 50 games before)`;
+    trend = up ? `<span class="good">▲ Improving</span> ${was}` : down ? `<span class="bad">▼ Slipping</span> ${was}` : `Steady ${was}`;
+  }
+  const extra = [trend, a && a.me != null ? `All-time: ${fmt(a.me, cat.unit)}` : "", r.n < 15 ? `based on ${r.n} games` : ""].filter(Boolean).join(" · ");
+  return `<div class="card"><div class="cat-head"><span class="cat-name">${cat.name}</span><span class="badge ${cls}">${label}</span></div>
+    <div class="desc">${cat.desc}</div>
+    <div class="bars"><span>You</span>${bar(r.me, "var(--accent)")}<b>${fmt(r.me, cat.unit)}</b>
+    <span>Opponents</span>${bar(r.opp, "var(--muted)")}<span>${fmt(r.opp, cat.unit)}</span></div>
+    <div class="trend">${extra}</div></div>`;
+}
+
+function render() {
+  const c = DATA.classes[current];
+  const [w, d, l] = c.wdl;
+  const score = c.n ? Math.round(100 * (w + d / 2) / c.n) : 0;
+  const lastRating = c.rating.length ? c.rating[c.rating.length - 1][1] : null;
+  const acc = c.cats.all && c.cats.all.accuracy.me;
+  let h = `<div class="card"><div class="stats">
+    <div class="stat"><b>${lastRating ?? "–"}</b><span>${current === "all" ? "Mixed ratings" : "Current rating"}</span></div>
+    <div class="stat"><b>${score}%</b><span>Score · ${w}W ${d}D ${l}L</span></div>
+    <div class="stat"><b>${fmt(acc)}</b><span>Avg accuracy</span></div></div>`;
+  if (c.rating.length > 2) h += lineChart([{pts: c.rating, color: "var(--accent)"}], v => Math.round(v), true);
+  h += `</div>`;
+
+  h += `<h2>Your game by area · last ${Math.min(50, c.n)} games</h2>`;
+  for (const cat of CATS) h += catCard(cat, c.cats);
+
+  if (c.months.length > 1) {
+    h += `<h2>Accuracy by month</h2><div class="card">` +
+      lineChart([
+        {pts: c.months.map((m, i) => [i, m.acc]), color: "var(--accent)"},
+        {pts: c.months.map((m, i) => [i, m.oacc]), color: "var(--muted)"}
+      ], v => v.toFixed(0), false, c.months.map(m => m.m)) +
+      `<div class="legend"><span style="color:var(--accent)">●</span> You &nbsp; ● Opponents</div></div>`;
+  }
+
+  for (const col of ["w", "b"]) {
+    const rows = c.openings.filter(o => o.color === col);
+    if (!rows.length) continue;
+    h += `<h2>Openings as ${col === "w" ? "White" : "Black"}</h2><div class="card"><table>
+      <tr><th>Opening</th><th class="num">Games</th><th class="num">Score</th><th class="num">Win chance at move 12</th></tr>`;
+    for (const o of rows) {
+      const sc = o.score >= 55 ? "good" : o.score < 45 ? "bad" : "";
+      h += `<tr><td>${esc(o.name)}</td><td class="num">${o.n}</td><td class="num ${sc}">${Math.round(o.score)}%</td><td class="num">${o.after == null ? "–" : Math.round(o.after) + "%"}</td></tr>`;
+    }
+    h += `</table></div>`;
+  }
+
+  h += `<h2>Recent games</h2><div class="card"><table>`;
+  for (const g of c.games) {
+    const rc = g.res === 1 ? "good" : g.res === 0 ? "bad" : "even";
+    const rt = g.res === 1 ? "Won" : g.res === 0 ? "Lost" : "Draw";
+    h += `<tr><td><a href="${esc(g.url)}" target="_blank" rel="noopener">${esc(g.oppName)}</a> <span class="sub">(${g.opp ?? "?"})</span>
+      <div class="sub">${g.color === "w" ? "White" : "Black"} · ${esc(g.open)} · ${day(g.end)}</div></td>
+      <td class="num ${rc}">${rt}<div class="sub">${esc(g.how)}</div></td>
+      <td class="num">${fmt(g.acc[0])}<div class="sub">vs ${fmt(g.acc[1])}</div></td></tr>`;
+  }
+  h += `</table></div><div class="sub" style="margin-top:20px">Coming next: your personal patterns (Stage 2) and your training plan (Stage 3).</div>`;
+  document.getElementById("view").innerHTML = h;
+}
+
+load();
+</script>
+</body>
+</html>
