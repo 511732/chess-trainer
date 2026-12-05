@@ -19,7 +19,7 @@
   const esc2 = s => String(s ?? "").replace(/[&<>"']/g, c =>
     ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const date = ts => new Date(ts * 1000).toLocaleDateString(undefined, {day: "numeric", month: "short", year: "2-digit"});
-  const pts = v => (v >= 0.1 ? v.toFixed(1) : "<0.1");
+  const pts = v => (v >= 1 ? v.toFixed(1) : v.toFixed(2));
 
   function trend(t) {
     if (!t) return "";
