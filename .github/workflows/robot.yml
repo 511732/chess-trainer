@@ -44,6 +44,10 @@ jobs:
           MAX_MINUTES: ${{ inputs.minutes || '150' }}
         run: python robot/analyze.py
 
+      - name: Find patterns
+        continue-on-error: true
+        run: python robot/patterns.py
+
       - name: Save results
         run: |
           git config user.name "chess-robot"
