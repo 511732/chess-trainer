@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urljoin
 
 import requests
 
@@ -37,7 +38,7 @@ MAX_WEEKS = 3         # weeks a block can continue before it's rotated out
 COOLDOWN_DAYS = 14    # rest period before a finished or rotated pattern can return
 RECENT = 20           # targets are measured on up to this many recent games
 MODELS_URL = "https://models.github.ai/inference/chat/completions"
-MODELS = ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"]
+MODELS = ["openai/gpt-4.1-mini", "openai/gpt-4o-mini", "openai/gpt-4o"]
 RESULT = {1: "win", 0.5: "draw", 0: "loss"}
 TILT = {"rushed", "two_loss", "session_cap"}
 DAILY = {"tag", "keys", "time_trouble", "king_center"} | TILT
@@ -60,6 +61,28 @@ METRICS = {
     "two_loss": ("lower", 8, "games", False),
     "session_cap": ("lower", 8, "games", False),
 }
+
+# Openings you might face, with one sensible system to suggest against each.
+# (colour you play, keyword in the opening name, suggestion)
+SYSTEMS = [
+    ("w", "sicilian", "the Open Sicilian (2.Nf3 and 3.d4) or the Alapin (2.c3)"),
+    ("w", "french", "the Advance Variation (3.e5) or the Exchange Variation (3.exd5)"),
+    ("w", "caro kann", "the Advance Variation (3.e5)"),
+    ("w", "scandinavian", "2.exd5 Qxd5 3.Nc3 with quick development"),
+    ("w", "pirc", "the Austrian Attack (f4) or the 150 Attack (Be3, Qd2)"),
+    ("w", "modern", "a classical setup with Nc3, Be3 and Qd2"),
+    ("w", "alekhine", "the Modern Variation (4.Nf3)"),
+    ("w", "dutch", "a simple setup with g3, Bg2 and an early Nc3"),
+    ("b", "italian", "the Two Knights (3...Nf6) or the Giuoco Piano (3...Bc5)"),
+    ("b", "ruy lopez", "the Morphy Defence (3...a6) or the Berlin (3...Nf6)"),
+    ("b", "scotch", "4...Nf6 or 4...Bc5"),
+    ("b", "vienna", "2...Nf6 with an early ...d5"),
+    ("b", "kings gambit", "2...d5, or accepting with 2...exf4"),
+    ("b", "london", "an early ...c5 with ...Qb6 ideas"),
+    ("b", "queens gambit", "the Queen's Gambit Declined (2...e6) or the Slav (2...c6)"),
+    ("b", "english", "a reversed Sicilian with 1...e5"),
+    ("b", "queens pawn", "a solid ...d5, ...Nf6, ...e6 setup"),
+]
 
 
 def C(area, title, learn, habit, themes=(), drill=None):
@@ -606,13 +629,47 @@ def spec_for(fid):
     return None
 
 
+def opening_role(color, fam):
+    """'own' if you chose this opening, 'facing' if your opponent did, 'neutral' if unclear."""
+    low = fam.lower()
+    for c, key, _ in SYSTEMS:
+        if key in low:
+            return "facing" if c == color else "own"
+    is_defence = "defense" in low or "defence" in low
+    is_white_name = any(w in low for w in ("opening", "attack", "system", " game"))
+    if color == "w":
+        return "facing" if is_defence else ("own" if is_white_name else "neutral")
+    return "own" if is_defence else ("facing" if is_white_name else "neutral")
+
+
+def opening_content(cp):
+    color, fam = cp[0], cp[1]
+    side = "White" if color == "w" else "Black"
+    role = opening_role(color, fam)
+    if role == "facing":
+        system = next((s for c, k, s in SYSTEMS if c == color and k in fam.lower()), None)
+        pick = f", such as {system}," if system else ""
+        return {"title": f"Handle the {fam} as {side}", "area": "Openings",
+                "learn": (f"Lessons: search '{fam}'. Pick one system to use against it as {side}{pick} "
+                          "and learn its first 8-10 moves and main plans, instead of trying to know every line."),
+                "drill": (f"Opening Explorer: play through your chosen system against the {fam} to move 12, "
+                          "three times. Then play two games against the computer starting from it."),
+                "habit": (f"Against the {fam}, play your chosen system every time this week so the plans stick. "
+                          "If your opponent leaves the main line, fall back on development, centre control and castling.")}
+    c = CONTENT["opening_line"]
+    title = c["title"] if role == "own" else "Your {fam} games as {side}"
+    return {"title": title.format(fam=fam, side=side), "area": "Openings",
+            "learn": c["learn"].format(fam=fam, side=side), "drill": c["drill"].format(fam=fam, side=side),
+            "habit": c["habit"].format(fam=fam, side=side)}
+
+
 def content_for(b):
     key, cp = b["content"], b.get("cparam")
+    if key == "opening_line" and cp:
+        return opening_content(cp)
     c = CONTENT.get(key) or CONTENT["situation"]
     values = {"fam": "", "side": "", "cap": 3, "label": "these games"}
-    if key == "opening_line" and cp:
-        values.update(fam=cp[1], side="White" if cp[0] == "w" else "Black")
-    elif key == "stamina" and cp:
+    if key == "stamina" and cp:
         values["cap"] = cp
     elif key == "game_generic" and cp:
         values["label"] = LABELS.get(cp, cp).lower()
@@ -793,6 +850,8 @@ def evaluate(b, ctx):
 
 def update(week, ctx, now):
     for b in week["blocks"]:
+        c = content_for(b)
+        b["title"], b["area"] = c["title"], c["area"]      # picks up wording improvements
         b["_results"] = evaluate(b, ctx)
         if b["status"] == "active" and b["_results"] and all(r["state"] == "met" for r in b["_results"]):
             b["status"], b["passedAt"] = "passed", now
@@ -900,25 +959,74 @@ SYSTEM = ("You are a warm, concise chess coach writing a short weekly note to a 
           "and end with one practical tip taken from the habits listed.")
 
 
+def parse_completion(raw):
+    """Read the model's answer, whether it came back in one piece or streamed in chunks."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return ((data["choices"][0]["message"]["content"]) or "").strip() or None
+    except (ValueError, KeyError, IndexError, TypeError):
+        pass
+    parts = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        chunk = line[5:].strip()
+        if chunk == "[DONE]":
+            break
+        try:
+            delta = json.loads(chunk)["choices"][0].get("delta") or {}
+            parts.append(delta.get("content") or "")
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+    return "".join(parts).strip() or None
+
+
+def call_model(model, headers, messages):
+    body = {"model": model, "messages": messages, "temperature": 0.4, "max_tokens": 350, "stream": False}
+    url = MODELS_URL
+    try:
+        for _ in range(3):            # follow redirects ourselves so the request stays a POST
+            r = requests.post(url, headers=headers, json=body, timeout=60, allow_redirects=False)
+            location = r.headers.get("Location")
+            if r.status_code in (301, 302, 303, 307, 308) and location:
+                url = urljoin(url, location)
+                print(f"GitHub Models ({model}): redirected to {url}")
+                continue
+            break
+    except requests.RequestException as exc:
+        print(f"GitHub Models ({model}) could not be reached: {exc}")
+        return None
+    raw = r.text or ""
+    if r.status_code != 200:
+        print(f"GitHub Models ({model}) answered {r.status_code}: {raw[:300]}")
+        return None
+    text = parse_completion(raw)
+    if not text:
+        print(f"GitHub Models ({model}) gave an unreadable answer "
+              f"(type: {r.headers.get('Content-Type')}, {len(raw)} characters): {raw[:300]!r}")
+    return text
+
+
 def ai_note(facts):
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
+        print("GitHub Models: no GITHUB_TOKEN available.")
         return None
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-               "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    header_sets = [
+        {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"},
+        {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+    ]
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(facts)}]
     for model in MODELS:
-        try:
-            r = requests.post(MODELS_URL, headers=headers, timeout=60, json={
-                "model": model, "temperature": 0.4, "max_tokens": 350,
-                "messages": [{"role": "system", "content": SYSTEM},
-                             {"role": "user", "content": json.dumps(facts)}]})
-            if r.status_code == 200:
-                text = r.json()["choices"][0]["message"]["content"].strip()
-                if text:
-                    return text[:1500]
-            print(f"GitHub Models ({model}) answered {r.status_code}: {r.text[:200]}")
-        except Exception as exc:
-            print(f"GitHub Models ({model}) failed: {exc}")
+        for headers in header_sets:
+            text = call_model(model, headers, messages)
+            if text:
+                return text[:1500]
     return None
 
 
@@ -1031,7 +1139,7 @@ def main():
     cls = primary_class(games, patterns, now)
     findings = (patterns.get(cls) or {}).get("findings") or []
 
-    week, carried = state.get("current"), []
+    week, carried, created = state.get("current"), [], False
     if week:
         update(week, ctx, now)
         if now > week["end"]:
@@ -1040,7 +1148,10 @@ def main():
     if week is None:
         week = create_week(state, carried, findings, summary, cls, ctx, now)
         state["current"] = week
+        created = True
         update(week, ctx, now)
+    if not created and week["blocks"] and week.get("noteBy") != "ai":
+        week["note"], week["noteBy"] = write_note(state, week, ctx, cls)   # keep trying for an AI note
 
     display = build_display(state, week, ctx, now, cls)
     for b in week["blocks"]:
