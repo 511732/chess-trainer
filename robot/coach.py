@@ -46,6 +46,7 @@ METRICS = {
     "conversion": ("higher", 5, "%", True),
     "defence": ("higher", 5, "%", True),
     "opening": ("higher", 10, "%", False),
+    "open_mid": ("higher", 4, "points", True),
     "endgame_acc": ("higher", 6, "%", False),
     "eg_type": ("higher", 4, "vs expected", True),
     "struct": ("higher", 5, "vs expected", True),
@@ -76,6 +77,33 @@ SYSTEMS = [
     ("b", "queens gambit", "the Queen's Gambit Declined (2...e6) or the Slav (2...c6)"),
     ("b", "english", "a reversed Sicilian with 1...e5"),
     ("b", "queens pawn", "a solid ...d5, ...Nf6, ...e6 setup"),
+]
+
+# Typical middlegame plans, for openings where you leave the opening fine but lose ground later.
+# (colour you play, keyword in the opening name, plans)
+PLANS = [
+    ("w", "sicilian", "Black's counterplay usually comes from the ...d5 break, a ...b5 queenside advance and "
+                      "pressure on the half-open c-file. White's chances are a kingside attack (f4-f5 or g4) "
+                      "and the d5 outpost."),
+    ("b", "sicilian", "Your counterplay as Black is the half-open c-file, ...b5 and the ...d5 break. "
+                      "Watch for White's kingside attack with f4-f5 or g4 and keep the d5 square covered."),
+    ("w", "french", "Black attacks your centre with ...c5 and ...f6, and often has a bad light-squared bishop. "
+                    "Keep the d4/e5 chain supported and play on the kingside."),
+    ("b", "french", "Hit White's centre with ...c5 and ...f6, and find a good job for your light-squared bishop "
+                    "(often via ...b6 and ...Ba6 or ...Bd7-e8-h5)."),
+    ("w", "caro kann", "Black aims for a solid structure and the ...c5 or ...e5 breaks. Use your space and "
+                       "start your attack before Black frees the position."),
+    ("b", "caro kann", "Develop the light-squared bishop before ...e6, then free your position with ...c5 "
+                       "or ...e5 at the right moment."),
+    ("b", "italian", "White's plans are the d4 break and a slow kingside build-up (Nbd2-f1-g3). Your "
+                     "counterplay is ...d5 at the right moment and queenside expansion."),
+    ("w", "italian", "Prepare d4 with c3, build up slowly with Nbd2-f1-g3, and watch for Black's ...d5 break."),
+    ("b", "ruy lopez", "White squeezes with c3 and d4 and a knight manoeuvre to g3. Your freeing ideas are "
+                       "...d5, ...c5 and ...f5."),
+    ("b", "london", "White builds a solid pyramid and attacks on the kingside (Ne5, h4 or Qf3). Your best "
+                    "counterplay is ...c5 and pressure on b2 and d4."),
+    ("b", "queens gambit", "The fight is over the c-file and White's minority attack (b4-b5) on your "
+                           "queenside. Look for ...c5 or ...e5 to free your position."),
 ]
 
 
@@ -336,6 +364,8 @@ def fmt(v, unit):
         return f"{v:.1f} per 10 games"
     if unit == "vs expected":
         return f"{v:+.0f}% vs expected"
+    if unit == "points":
+        return f"{v:+.0f} points"
     n = int(round(v))
     return f"{n} game{'' if n == 1 else 's'}"
 
@@ -444,6 +474,15 @@ def measure(kind, p, games, ctx):
         vals = [g["oe"] for g in games if g.get("oe") is not None
                 and (not p or (g.get("color") == p[0] and g.get("fam") == p[1]))]
         return avg(vals), len(vals)
+    if kind == "open_mid":
+        vals = []
+        for g in games:
+            w = g.get("w") or []
+            if g.get("color") != p[0] or g.get("fam") != p[1] or len(w) <= 24:
+                continue
+            start, later = w[24], w[min(50, len(w) - 1)]
+            vals.append((later - start) if p[0] == "w" else (start - later))
+        return avg(vals), len(vals)
     if kind == "endgame_acc":
         vals = [g["ph"]["e"][0] for g in games
                 if g.get("ph") and g["ph"].get("e") and g["ph"]["e"][0] is not None]
@@ -492,7 +531,7 @@ def make_target(kind, base):
         return round(base + (5 if base < 55 else 3))
     if kind == "endgame_acc":
         return round(base + 4)
-    if kind in ("eg_type", "struct", "rated"):
+    if kind in ("eg_type", "struct", "rated", "open_mid"):
         return round(max(base + 5, base / 2))
     if kind == "rushed":
         return round(min(20.0, base * 0.5))
@@ -517,6 +556,9 @@ def metric_name(m):
         if p:
             return f"Your win chance at move 12 in the {p[1]} as {'White' if p[0] == 'w' else 'Black'}"
         return "Your average win chance at move 12"
+    if k == "open_mid":
+        return (f"Win chance gained or lost between move 12 and move 25 in the {p[1]} "
+                f"as {'White' if p[0] == 'w' else 'Black'}")
     if k == "endgame_acc":
         return "Your move accuracy in endgames"
     if k == "eg_type":
@@ -540,7 +582,7 @@ def sample_noun(kind, p):
     nouns = {"conversion": "clearly winning games", "defence": "clearly lost games",
              "endgame_acc": "games reaching an endgame", "eg_type": "endgames of this type",
              "struct": "games with this structure", "rushed": "games right after a loss",
-             "rated": "matching games"}
+             "rated": "matching games", "open_mid": "games in this opening"}
     if kind == "opening" and p:
         return "games in this opening"
     return nouns.get(kind, "games")
@@ -610,7 +652,7 @@ def spec_for(fid):
     if kind == "g":
         if rest.startswith("open:"):
             color, fam = rest[5:].split("|", 1)
-            return "opening_line", [color, fam], [("opening", [color, fam])]
+            return "opening_line", [color, fam], [("opening", [color, fam])]   # refined by opening_plan()
         if rest == "s:king_center":
             return "king_center", None, [("king_center", None)]
         if rest.startswith("s:"):
@@ -643,9 +685,31 @@ def opening_role(color, fam):
     return "own" if is_defence else ("facing" if is_white_name else "neutral")
 
 
+def opening_plan(color, fam, ctx, cls, t):
+    """Decide whether an opening problem is in the opening itself or in the middlegame after it."""
+    p = [color, fam]
+    oe, n = measure("opening", p, ctx.before("opening", p, t, cls), ctx)
+    if oe is not None and n >= 4 and oe >= 50:
+        note = (f" You leave the opening fine ({oe:.0f}% win chance at move 12 on average), "
+                "so the points slip away later, in the middlegame.")
+        return [color, fam, "middle"], [("open_mid", p)], note
+    note = f" You come out of the opening worse ({oe:.0f}% win chance at move 12 on average)." if oe is not None else ""
+    return [color, fam, "prep"], [("opening", p)], note
+
+
 def opening_content(cp):
     color, fam = cp[0], cp[1]
+    mode = cp[2] if len(cp) > 2 else "prep"
     side = "White" if color == "w" else "Black"
+    if mode == "middle":
+        plan = next((t for c, k, t in PLANS if c == color and k in fam.lower()), None)
+        return {"title": f"{fam} as {side}: after the opening", "area": "Openings",
+                "learn": (f"Lessons: search '{fam} middlegame' or '{fam} plans'. "
+                          + (plan or "Learn the typical pawn breaks and which side of the board each player attacks.")),
+                "drill": (f"Opening Explorer: go to your usual {fam} line at move 12 and play through two master "
+                          "games from there to move 25, guessing each move before you see it."),
+                "habit": (f"In the {fam}, around move 12 ask: what is my opponent's usual counterplay here? "
+                          "Spend a move stopping it before pushing your own plan.")}
     role = opening_role(color, fam)
     if role == "facing":
         system = next((s for c, k, s in SYSTEMS if c == color and k in fam.lower()), None)
@@ -766,17 +830,13 @@ def category_findings(summary, cls):
 
 
 # ---- Building and grading the plan -------------------------------------------------------------
-def new_block(finding, ctx, cls, now):
-    spec = spec_for(finding["id"])
-    if not spec:
-        return None
-    key, cparam, wanted = spec
+def build_metrics(wanted, ctx, cls, t):
     metrics = []
     for kind, p in wanted:
         better, minimum, unit, _ = METRICS[kind]
         if kind == "opening" and p:
             minimum = 4
-        base, n = measure(kind, p, ctx.before(kind, p, now, cls), ctx)
+        base, n = measure(kind, p, ctx.before(kind, p, t, cls), ctx)
         if base is None or n < minimum:
             continue
         target = make_target(kind, base)
@@ -786,14 +846,37 @@ def new_block(finding, ctx, cls, now):
                         "unit": unit, "baseline": base, "target": target})
     if len(metrics) > 1:
         metrics = [m for m in metrics if not (m["kind"] == "keys" and m["baseline"] < 1.0)] or metrics
+    return metrics
+
+
+def new_block(finding, ctx, cls, now):
+    spec = spec_for(finding["id"])
+    if not spec:
+        return None
+    key, cparam, wanted = spec
+    why = finding.get("text", "")
+    if key == "opening_line":
+        cparam, wanted, extra = opening_plan(cparam[0], cparam[1], ctx, cls, now)
+        why += extra
+    metrics = build_metrics(wanted, ctx, cls, now)
     if not metrics:
         return None
     block = {"id": f"{finding['id']}@{int(now)}", "fid": finding["id"], "content": key, "cparam": cparam,
-             "why": finding.get("text", ""), "cls": cls, "start": now, "weeks": 1,
-             "status": "active", "metrics": metrics}
+             "why": why, "cls": cls, "start": now, "weeks": 1, "status": "active", "metrics": metrics}
     c = content_for(block)
     block["title"], block["area"] = c["title"], c["area"]
     return block
+
+
+def migrate_opening(b, ctx):
+    """Upgrade opening blocks made by the earlier version to check where the points are really lost."""
+    cp = b.get("cparam") or []
+    if b["content"] != "opening_line" or len(cp) != 2:
+        return
+    cparam, wanted, extra = opening_plan(cp[0], cp[1], ctx, b["cls"], b["start"])
+    metrics = build_metrics(wanted, ctx, b["cls"], b["start"])
+    if metrics:
+        b["cparam"], b["metrics"], b["why"] = cparam, metrics, b["why"] + extra
 
 
 def choose(cands, existing, cooldown, ctx, cls, now, limit):
@@ -844,6 +927,7 @@ def evaluate(b, ctx):
 
 def update(week, ctx, now):
     for b in week["blocks"]:
+        migrate_opening(b, ctx)
         c = content_for(b)
         b["title"], b["area"] = c["title"], c["area"]      # picks up wording improvements
         b["_results"] = evaluate(b, ctx)
@@ -967,10 +1051,10 @@ def coach_note(state, week):
     else:
         parts.append("This is your first training week.")
     focus = []
-    for b in blocks:
+    for i, b in enumerate(blocks, 1):
         m = b["metrics"][0]
-        focus.append(f"{b['title']}: {metric_name(m)} from {fmt(m['baseline'], m['unit'])} "
-                     f"to {fmt(m['target'], m['unit'])}")
+        focus.append(f"({i}) {b['title']}, aiming to move \"{metric_name(m)}\" from "
+                     f"{fmt(m['baseline'], m['unit'])} to {fmt(m['target'], m['unit'])}")
     parts.append("This week: " + "; ".join(focus) + ".")
     results = [r for b in blocks for r in (b.get("_results") or [])]
     met = sum(r["state"] == "met" for r in results)
