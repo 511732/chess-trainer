@@ -71,4 +71,13 @@ jobs:
           path: docs
 
       - id: deploy
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: Wait before trying to publish again
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+
+      - name: Publish again
+        if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4
