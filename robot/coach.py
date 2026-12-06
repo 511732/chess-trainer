@@ -9,14 +9,10 @@ dashboard shows).
 """
 import json
 import math
-import os
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urljoin
-
-import requests
 
 from analyze import API, USER, get_json
 from patterns import LABELS, SESSION_GAP, SITUATION, TAGS, load_games, scan
@@ -37,8 +33,6 @@ MAX_BLOCKS = 3        # training blocks per week
 MAX_WEEKS = 3         # weeks a block can continue before it's rotated out
 COOLDOWN_DAYS = 14    # rest period before a finished or rotated pattern can return
 RECENT = 20           # targets are measured on up to this many recent games
-MODELS_URL = "https://models.github.ai/inference/chat/completions"
-MODELS = ["openai/gpt-4.1-mini", "openai/gpt-4o-mini", "openai/gpt-4o"]
 RESULT = {1: "win", 0.5: "draw", 0: "loss"}
 TILT = {"rushed", "two_loss", "session_cap"}
 DAILY = {"tag", "keys", "time_trouble", "king_center"} | TILT
@@ -344,6 +338,13 @@ def fmt(v, unit):
         return f"{v:+.0f}% vs expected"
     n = int(round(v))
     return f"{n} game{'' if n == 1 else 's'}"
+
+
+def join_list(items):
+    items = list(items)
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def expected(g):
@@ -748,13 +749,6 @@ def primary_class(games, patterns, now):
     return "all"
 
 
-def latest_rating(ctx, cls):
-    for g in reversed(ctx.pool("x", cls)):
-        if g.get("me"):
-            return g["me"]
-    return None
-
-
 def category_findings(summary, cls):
     cats = ((((summary.get("classes") or {}).get(cls) or {}).get("cats") or {}).get("recent")) or {}
     out = []
@@ -951,114 +945,43 @@ def day_state(rule, games, ctx):
     return "fail" if bad else "pass"
 
 
-# ---- Coach's note ------------------------------------------------------------------------------
-SYSTEM = ("You are a warm, concise chess coach writing a short weekly note to a club player. "
-          "Use only the facts in the JSON you are given. Do not invent chess analysis, openings, moves or numbers. "
-          "Write 3 to 5 sentences of plain prose: no lists, no headings, no emojis. "
-          "If last week has results, start with them; then explain this week's focus and why it matters, "
-          "and end with one practical tip taken from the habits listed.")
-
-
-def parse_completion(raw):
-    """Read the model's answer, whether it came back in one piece or streamed in chunks."""
-    raw = (raw or "").strip()
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-        return ((data["choices"][0]["message"]["content"]) or "").strip() or None
-    except (ValueError, KeyError, IndexError, TypeError):
-        pass
+# ---- Coach's note (built from your own numbers, refreshed every run) ---------------------------
+def coach_note(state, week):
+    blocks = week["blocks"]
+    if not blocks:
+        return "Not enough analyzed games to build a plan yet."
     parts = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        chunk = line[5:].strip()
-        if chunk == "[DONE]":
-            break
-        try:
-            delta = json.loads(chunk)["choices"][0].get("delta") or {}
-            parts.append(delta.get("content") or "")
-        except (ValueError, KeyError, IndexError, TypeError):
-            continue
-    return "".join(parts).strip() or None
-
-
-def call_model(model, headers, messages):
-    body = {"model": model, "messages": messages, "temperature": 0.4, "max_tokens": 350, "stream": False}
-    url = MODELS_URL
-    try:
-        for _ in range(3):            # follow redirects ourselves so the request stays a POST
-            r = requests.post(url, headers=headers, json=body, timeout=60, allow_redirects=False)
-            location = r.headers.get("Location")
-            if r.status_code in (301, 302, 303, 307, 308) and location:
-                url = urljoin(url, location)
-                print(f"GitHub Models ({model}): redirected to {url}")
-                continue
-            break
-    except requests.RequestException as exc:
-        print(f"GitHub Models ({model}) could not be reached: {exc}")
-        return None
-    raw = r.text or ""
-    if r.status_code != 200:
-        print(f"GitHub Models ({model}) answered {r.status_code}: {raw[:300]}")
-        return None
-    text = parse_completion(raw)
-    if not text:
-        print(f"GitHub Models ({model}) gave an unreadable answer "
-              f"(type: {r.headers.get('Content-Type')}, {len(raw)} characters): {raw[:300]!r}")
-    return text
-
-
-def ai_note(facts):
-    token = os.environ.get("GITHUB_TOKEN")
-    if not token:
-        print("GitHub Models: no GITHUB_TOKEN available.")
-        return None
-    header_sets = [
-        {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"},
-        {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
-    ]
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(facts)}]
-    for model in MODELS:
-        for headers in header_sets:
-            text = call_model(model, headers, messages)
-            if text:
-                return text[:1500]
-    return None
-
-
-def template_note(blocks, last):
-    parts = []
+    last = state["history"][-1] if state["history"] else None
     if last:
         done = [i["title"] for i in last["items"] if i["result"] in ("passed", "fixed")]
         going = [i["title"] for i in last["items"] if i["result"] == "carried"]
+        resting = [i["title"] for i in last["items"] if i["result"] == "paused"]
         if done:
-            parts.append("Last week you reached your targets in: " + "; ".join(done) + ".")
+            parts.append(f"Last week you reached your targets in {join_list(done)}. Well done.")
         if going:
-            parts.append("Still in progress: " + "; ".join(going) + ".")
-    if blocks:
-        parts.append("This week's focus: " + "; ".join(b["title"] for b in blocks) + ".")
-    parts.append("Do each Learn session first, then the drills, and bring each block's habit into every game. "
-                 "The targets update by themselves as you play.")
+            verb = "continues" if len(going) == 1 else "continue"
+            parts.append(f"{join_list(going)} {verb} this week with harder drills.")
+        if resting:
+            parts.append(f"{join_list(resting)} takes a two-week break after three weeks without "
+                         "reaching the target; it can come back later.")
+    else:
+        parts.append("This is your first training week.")
+    focus = []
+    for b in blocks:
+        m = b["metrics"][0]
+        focus.append(f"{b['title']}: {metric_name(m)} from {fmt(m['baseline'], m['unit'])} "
+                     f"to {fmt(m['target'], m['unit'])}")
+    parts.append("This week: " + "; ".join(focus) + ".")
+    results = [r for b in blocks for r in (b.get("_results") or [])]
+    met = sum(r["state"] == "met" for r in results)
+    if results and met:
+        parts.append(f"So far {met} of {len(results)} targets met.")
+    elif results and all(r["state"] == "collecting" for r in results):
+        parts.append("Your targets fill in as you play; each needs a few games first.")
+    elif results:
+        parts.append("No target met yet. Keep going: the numbers update after every game.")
+    parts.append("Tip for every game: " + content_for(blocks[0])["habit"])
     return " ".join(parts)
-
-
-def write_note(state, week, ctx, cls):
-    last = state["history"][-1] if state["history"] else None
-    facts = {"time_control": cls, "rating": latest_rating(ctx, cls),
-             "last_week": last["items"] if last else [],
-             "this_week": [{"title": b["title"], "area": b["area"], "why": b["why"],
-                            "habit": content_for(b)["habit"],
-                            "targets": [{"measure": metric_name(m), "from": fmt(m["baseline"], m["unit"]),
-                                         "to": fmt(m["target"], m["unit"])} for m in b["metrics"]]}
-                           for b in week["blocks"]]}
-    text = ai_note(facts) if week["blocks"] else None
-    if text:
-        return text, "ai"
-    return template_note(week["blocks"], last), "template"
 
 
 def create_week(state, carried, findings, summary, cls, ctx, now):
@@ -1074,7 +997,6 @@ def create_week(state, carried, findings, summary, cls, ctx, now):
             "blocks": blocks}
     week["rule"] = choose_rule(blocks) if blocks else None
     week["schedule"] = build_schedule(blocks, start, end.date()) if blocks else []
-    week["note"], week["noteBy"] = write_note(state, week, ctx, cls)
     return week
 
 
@@ -1119,7 +1041,7 @@ def build_display(state, week, ctx, now, cls):
             days.append({"label": f"{d:%a} {d.day}", "state": st, "today": d == today})
         rule_out = {"text": rule_text(rule), "days": days}
     return {"updated": datetime.now(timezone.utc).isoformat(timespec="minutes"), "cls": cls,
-            "week": {"label": week["label"]}, "note": week.get("note"), "noteBy": week.get("noteBy"),
+            "week": {"label": week["label"]}, "note": coach_note(state, week),
             "blocks": blocks, "today": {"label": day_label(today), "sessions": today_items, "rule": rule_out},
             "schedule": schedule, "history": state["history"], "fixed": state["fixed"]}
 
@@ -1139,7 +1061,7 @@ def main():
     cls = primary_class(games, patterns, now)
     findings = (patterns.get(cls) or {}).get("findings") or []
 
-    week, carried, created = state.get("current"), [], False
+    week, carried = state.get("current"), []
     if week:
         update(week, ctx, now)
         if now > week["end"]:
@@ -1148,10 +1070,9 @@ def main():
     if week is None:
         week = create_week(state, carried, findings, summary, cls, ctx, now)
         state["current"] = week
-        created = True
         update(week, ctx, now)
-    if not created and week["blocks"] and week.get("noteBy") != "ai":
-        week["note"], week["noteBy"] = write_note(state, week, ctx, cls)   # keep trying for an AI note
+    week.pop("note", None)          # notes from older versions are no longer stored
+    week.pop("noteBy", None)
 
     display = build_display(state, week, ctx, now, cls)
     for b in week["blocks"]:
@@ -1159,7 +1080,6 @@ def main():
     write_json(STATE_FILE, state)
     write_json(OUT_FILE, display)
     print(f"Week {week['label']} ({cls}): " + "; ".join(b["title"] for b in week["blocks"]))
-    print(f"Coach's note written by: {week.get('noteBy')}")
 
 
 if __name__ == "__main__":
