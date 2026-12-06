@@ -14,7 +14,6 @@ permissions:
   contents: write
   pages: write
   id-token: write
-  models: read
 
 concurrency:
   group: chess-robot
@@ -51,8 +50,6 @@ jobs:
 
       - name: Plan training
         continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python robot/coach.py
 
       - name: Save results
